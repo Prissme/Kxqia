@@ -203,6 +203,22 @@ def _is_privileged_member(member: discord.Member) -> bool:
     return permissions.administrator or permissions.manage_guild
 
 
+def _security_owner_ids() -> set[str]:
+    """IDs autorisés à gérer la whitelist de sécurité en plus du owner du serveur (env SECURITY_OWNER_IDS, séparés par des virgules)."""
+    raw = os.getenv("SECURITY_OWNER_IDS", "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _can_manage_security_whitelist(interaction: discord.Interaction) -> bool:
+    """Seul le owner du serveur (ou un ID listé dans SECURITY_OWNER_IDS) peut toucher à la whitelist.
+    Être administrateur ne suffit PAS, sinon un admin pourrait se dé-whitelister / dé-whitelister les autres."""
+    user_id = str(interaction.user.id)
+    if user_id in _security_owner_ids():
+        return True
+    guild = interaction.guild
+    return guild is not None and str(guild.owner_id) == user_id
+
+
 def _extract_blocked_links(content: str) -> list[str]:
     return [url for url in URL_REGEX.findall(content) if not _is_allowed_link(url)]
 
@@ -1056,8 +1072,13 @@ class StealOrShareChoiceView(discord.ui.View):
 
 @bot.tree.command(name='whitelist', description="Empêche un utilisateur ou un bot d'être flag par l'anti-nuke / anti-raid")
 @app_commands.describe(cible="Utilisateur ou bot à ajouter à la whitelist de sécurité")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def whitelist_cmd(interaction: discord.Interaction, cible: discord.User):
+    # Accès restreint au owner : on refuse silencieusement les autres admins
+    if not _can_manage_security_whitelist(interaction):
+        logger.warning(f"Tentative /whitelist refusée par {interaction.user} ({interaction.user.id}) sur {cible.id}")
+        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+        return
     try:
         db.add_to_security_whitelist(str(cible.id))
         await interaction.response.send_message(
@@ -1072,8 +1093,13 @@ async def whitelist_cmd(interaction: discord.Interaction, cible: discord.User):
 
 @bot.tree.command(name='unwhitelist', description="Retire un utilisateur ou un bot de la whitelist de sécurité")
 @app_commands.describe(cible="Utilisateur ou bot à retirer de la whitelist de sécurité")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def unwhitelist_cmd(interaction: discord.Interaction, cible: discord.User):
+    # Accès restreint au owner : on refuse les autres admins (et on garde une trace)
+    if not _can_manage_security_whitelist(interaction):
+        logger.warning(f"Tentative /unwhitelist refusée par {interaction.user} ({interaction.user.id}) sur {cible.id}")
+        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+        return
     try:
         removed = db.remove_from_security_whitelist(str(cible.id))
         if removed:
@@ -1088,6 +1114,39 @@ async def unwhitelist_cmd(interaction: discord.Interaction, cible: discord.User)
             )
     except Exception as e:
         logger.error(f"Erreur dans /unwhitelist: {e}")
+        if not interaction.response.is_done():
+            await interaction.response.send_message("Une erreur est survenue.", ephemeral=True)
+
+
+@bot.tree.command(name='whitelistlist', description="Affiche la liste des utilisateurs / bots whitelistés (anti-nuke / anti-raid)")
+@app_commands.default_permissions(administrator=True)
+async def whitelistlist_cmd(interaction: discord.Interaction):
+    # Réservé au owner, comme /whitelist et /unwhitelist
+    if not _can_manage_security_whitelist(interaction):
+        logger.warning(f"Tentative /whitelistlist refusée par {interaction.user} ({interaction.user.id})")
+        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+        return
+    try:
+        ids = db.get_security_whitelist()
+        if not ids:
+            await interaction.response.send_message("ℹ️ La whitelist de sécurité est vide.", ephemeral=True)
+            return
+        lines = []
+        for uid in ids:
+            # Mention cliquable + ID brut (utile si le compte a quitté le serveur)
+            lines.append(f"• <@{uid}> (`{uid}`)")
+        texte = "\n".join(lines)
+        # Limite Discord pour la description d'un embed : 4096 caractères
+        if len(texte) > 4000:
+            texte = texte[:4000] + "\n…"
+        embed = discord.Embed(
+            title=f"🔐 Whitelist de sécurité ({len(ids)})",
+            description=texte,
+            color=0x2ECC71,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+    except Exception as e:
+        logger.error(f"Erreur dans /whitelistlist: {e}")
         if not interaction.response.is_done():
             await interaction.response.send_message("Une erreur est survenue.", ephemeral=True)
 
@@ -1902,9 +1961,7 @@ async def help_admin(interaction: discord.Interaction):
     embed.add_field(
         name="🛡️ Sécurité",
         value=(
-            "`!securitycheck` — Vérifier la config Anti-Nuke / Anti-Raid\n"
-            "`/whitelist [cible]` — Exempter un utilisateur ou un bot de l'anti-nuke / anti-raid\n"
-            "`/unwhitelist [cible]` — Retirer un utilisateur ou un bot de la whitelist"
+            "`!securitycheck` — Vérifier la config Anti-Nuke / Anti-Raid"
         ),
         inline=False,
     )
