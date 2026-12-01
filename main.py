@@ -46,6 +46,7 @@ from database.batch_manager import (
 from database.models import Config
 from bot.anti_nuke import AntiNuke
 from bot.anti_raid import AntiRaid
+from bot.security_alerts import send_security_alert, check_bot_hierarchy
 from bot.slow_mode import SlowModeManager
 from bot.level_roles import sync_level_roles
 from bot.card_generator import generate_levelup_card, generate_topxp_card, generate_xp_card, generate_roles_card
@@ -209,14 +210,60 @@ def _security_owner_ids() -> set[str]:
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
-def _can_manage_security_whitelist(interaction: discord.Interaction) -> bool:
-    """Seul le owner du serveur (ou un ID listé dans SECURITY_OWNER_IDS) peut toucher à la whitelist.
-    Être administrateur ne suffit PAS, sinon un admin pourrait se dé-whitelister / dé-whitelister les autres."""
-    user_id = str(interaction.user.id)
-    if user_id in _security_owner_ids():
+def _is_security_owner(user_id: int, guild: Optional[discord.Guild]) -> bool:
+    """True si l'utilisateur est le owner du serveur ou figure dans SECURITY_OWNER_IDS.
+    Être administrateur ne suffit PAS pour les commandes sensibles (whitelist, XP, giverole...)."""
+    uid = str(user_id)
+    if uid in _security_owner_ids():
         return True
-    guild = interaction.guild
-    return guild is not None and str(guild.owner_id) == user_id
+    return guild is not None and str(guild.owner_id) == uid
+
+
+def _can_manage_security_whitelist(interaction: discord.Interaction) -> bool:
+    return _is_security_owner(interaction.user.id, interaction.guild)
+
+
+async def _security_log(
+    guild: Optional[discord.Guild],
+    title: str,
+    description: str,
+    *,
+    color: int = 0xF39C12,
+    dm: bool = False,
+) -> None:
+    """Trace une action sensible : table des logs + salon de logs de sécurité (MP au owner si dm=True)."""
+    try:
+        db.log_event(
+            'security', 'warning', f"{title} — {description}"[:500],
+            guild_id=str(guild.id) if guild else None,
+        )
+    except Exception:
+        pass
+    if guild is None:
+        return
+    try:
+        await send_security_alert(
+            guild, title, description,
+            config=anti_nuke.config, color=color, dm_owner_fallback=dm,
+        )
+    except Exception:
+        logger.exception("Impossible d'envoyer le log de sécurité")
+
+
+async def _require_security_owner(interaction: discord.Interaction, command_name: str) -> bool:
+    """Vérifie que l'auteur est le owner. Sinon : refus éphémère + trace + alerte au owner."""
+    if _can_manage_security_whitelist(interaction):
+        return True
+    logger.warning("Tentative /%s refusée par %s (%s)", command_name, interaction.user, interaction.user.id)
+    await _security_log(
+        interaction.guild,
+        "⛔ Tentative de commande réservée au owner",
+        f"{interaction.user.mention} (`{interaction.user.id}`) a tenté `/{command_name}`.",
+        color=0xE74C3C,
+        dm=True,
+    )
+    await _send_ephemeral(interaction, "⛔ Commande réservée au propriétaire du serveur.")
+    return False
 
 
 def _extract_blocked_links(content: str) -> list[str]:
@@ -1074,13 +1121,15 @@ class StealOrShareChoiceView(discord.ui.View):
 @app_commands.describe(cible="Utilisateur ou bot à ajouter à la whitelist de sécurité")
 @app_commands.default_permissions(administrator=True)
 async def whitelist_cmd(interaction: discord.Interaction, cible: discord.User):
-    # Accès restreint au owner : on refuse silencieusement les autres admins
-    if not _can_manage_security_whitelist(interaction):
-        logger.warning(f"Tentative /whitelist refusée par {interaction.user} ({interaction.user.id}) sur {cible.id}")
-        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+    # Accès restreint au owner : les autres admins sont refusés (et tracés)
+    if not await _require_security_owner(interaction, 'whitelist'):
         return
     try:
         db.add_to_security_whitelist(str(cible.id))
+        await _security_log(
+            interaction.guild, "🔐 Whitelist modifiée",
+            f"{interaction.user.mention} a whitelisté {cible.mention} (`{cible.id}`).",
+        )
         await interaction.response.send_message(
             f"✅ {cible.mention} est maintenant whitelisté(e) et ne peut plus être flag par l'anti-nuke / anti-raid.",
             ephemeral=True,
@@ -1095,13 +1144,16 @@ async def whitelist_cmd(interaction: discord.Interaction, cible: discord.User):
 @app_commands.describe(cible="Utilisateur ou bot à retirer de la whitelist de sécurité")
 @app_commands.default_permissions(administrator=True)
 async def unwhitelist_cmd(interaction: discord.Interaction, cible: discord.User):
-    # Accès restreint au owner : on refuse les autres admins (et on garde une trace)
-    if not _can_manage_security_whitelist(interaction):
-        logger.warning(f"Tentative /unwhitelist refusée par {interaction.user} ({interaction.user.id}) sur {cible.id}")
-        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+    # Accès restreint au owner : les autres admins sont refusés (et tracés)
+    if not await _require_security_owner(interaction, 'unwhitelist'):
         return
     try:
         removed = db.remove_from_security_whitelist(str(cible.id))
+        if removed:
+            await _security_log(
+                interaction.guild, "🔓 Whitelist modifiée",
+                f"{interaction.user.mention} a retiré {cible.mention} (`{cible.id}`) de la whitelist.",
+            )
         if removed:
             await interaction.response.send_message(
                 f"✅ {cible.mention} a été retiré(e) de la whitelist de sécurité.",
@@ -1122,9 +1174,7 @@ async def unwhitelist_cmd(interaction: discord.Interaction, cible: discord.User)
 @app_commands.default_permissions(administrator=True)
 async def whitelistlist_cmd(interaction: discord.Interaction):
     # Réservé au owner, comme /whitelist et /unwhitelist
-    if not _can_manage_security_whitelist(interaction):
-        logger.warning(f"Tentative /whitelistlist refusée par {interaction.user} ({interaction.user.id})")
-        await interaction.response.send_message("⛔ Commande réservée au propriétaire du serveur.", ephemeral=True)
+    if not await _require_security_owner(interaction, 'whitelistlist'):
         return
     try:
         ids = db.get_security_whitelist()
@@ -1294,8 +1344,11 @@ async def topxp_slash(interaction: discord.Interaction):
 
 @bot.tree.command(name='addxp', description='Ajoute de l\'XP à un utilisateur (ignore les limites journalières)')
 @app_commands.describe(user='Utilisateur', amount='Quantité d\'XP à ajouter')
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def addxp(interaction: discord.Interaction, user: discord.Member, amount: int):
+    # Réservé au owner : un admin ne peut pas se donner / donner de l'XP
+    if not await _require_security_owner(interaction, 'addxp'):
+        return
     if amount <= 0:
         await interaction.response.send_message("La quantité d'XP doit être positive.", ephemeral=True)
         return
@@ -1311,6 +1364,10 @@ async def addxp(interaction: discord.Interaction, user: discord.Member, amount: 
         new_xp = min(MAX_XP, current_xp + amount)
 
         db.set_user_xp(guild_id_str, user_id_str, str(user), new_xp)
+        await _security_log(
+            interaction.guild, "📊 /addxp utilisé",
+            f"{interaction.user.mention} a ajouté {amount} XP à {user.mention} (total : {new_xp}).",
+        )
 
         new_level = _xp_to_level(new_xp)
         old_level = _xp_to_level(current_xp)
@@ -1329,8 +1386,11 @@ async def addxp(interaction: discord.Interaction, user: discord.Member, amount: 
 
 @bot.tree.command(name='removexp', description='Retire de l\'XP à un utilisateur (minimum 0)')
 @app_commands.describe(user='Utilisateur', amount='Quantité d\'XP à retirer')
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def removexp(interaction: discord.Interaction, user: discord.Member, amount: int):
+    # Réservé au owner
+    if not await _require_security_owner(interaction, 'removexp'):
+        return
     if amount <= 0:
         await interaction.response.send_message("La quantité d'XP doit être positive.", ephemeral=True)
         return
@@ -1346,6 +1406,10 @@ async def removexp(interaction: discord.Interaction, user: discord.Member, amoun
         new_xp = max(0, current_xp - amount)
 
         db.set_user_xp(guild_id_str, user_id_str, str(user), new_xp)
+        await _security_log(
+            interaction.guild, "📊 /removexp utilisé",
+            f"{interaction.user.mention} a retiré {amount} XP à {user.mention} (total : {new_xp}).",
+        )
 
         old_level = _xp_to_level(current_xp)
         new_level = _xp_to_level(new_xp)
@@ -1390,6 +1454,11 @@ class ResetXPConfirmView(discord.ui.View):
         try:
             removed = db.reset_guild_xp(self.guild_id)
             _daily_xp.pop(interaction.guild.id, None)
+            await _security_log(
+                interaction.guild, "🧨 XP du serveur réinitialisée",
+                f"{interaction.user.mention} a réinitialisé l'XP de {removed} membre(s).",
+                color=0xE74C3C, dm=True,
+            )
             await interaction.response.edit_message(
                 content=f"✅ XP réinitialisée pour tout le serveur ({removed} membre(s) concerné(s)).",
                 view=self
@@ -1409,8 +1478,11 @@ class ResetXPConfirmView(discord.ui.View):
 
 
 @bot.tree.command(name='resetxp', description="Réinitialise l'XP de TOUT le serveur (irréversible)")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def resetxp(interaction: discord.Interaction):
+    # Réservé au owner : action irréversible sur tout le serveur
+    if not await _require_security_owner(interaction, 'resetxp'):
+        return
     guild_id_str = str(interaction.guild.id)
     view = ResetXPConfirmView(author_id=interaction.user.id, guild_id=guild_id_str)
     await interaction.response.send_message(
@@ -1445,6 +1517,14 @@ async def on_ready():
             logger.warning("Rôles de niveau introuvables dans '%s' : %s", guild.name, ", ".join(missing))
         else:
             logger.info("Tous les rôles de niveau sont présents dans '%s'.", guild.name)
+
+    # Sécurité : reconstitue les compteurs anti-nuke (via le journal d'audit) et vérifie la hiérarchie du bot
+    for guild in bot.guilds:
+        try:
+            await anti_nuke.warm_up(guild)
+            await anti_nuke.run_hierarchy_check(guild)
+        except Exception:
+            logger.exception("Vérifications de sécurité au démarrage impossibles sur '%s'", guild.name)
 
     try:
         synced = await bot.tree.sync()
@@ -1542,7 +1622,13 @@ async def on_member_join(member: discord.Member):
                      user_id=str(member.id), user_name=str(member), guild_id=str(member.guild.id))
         anti_raid.handle_member_join(member)
     except Exception:
-        pass
+        logger.exception("Erreur dans on_member_join (anti-raid)")
+    if member.bot:
+        # Un bot n'est accepté que s'il est ajouté par un utilisateur de confiance
+        try:
+            await anti_nuke.handle_bot_add(member)
+        except Exception:
+            logger.exception("Erreur anti-nuke (ajout de bot)")
 
 
 @bot.event
@@ -1552,6 +1638,11 @@ async def on_member_remove(member: discord.Member):
                      user_id=str(member.id), user_name=str(member), guild_id=str(member.guild.id))
     except Exception:
         pass
+    # Détecte les expulsions en masse (le journal d'audit distingue kick / départ volontaire)
+    try:
+        await anti_nuke.handle_kick(member)
+    except Exception:
+        logger.exception("Erreur anti-nuke (expulsion)")
 
 
 @bot.event
@@ -1559,7 +1650,15 @@ async def on_guild_channel_delete(channel):
     try:
         await anti_nuke.handle_channel_delete(channel)
     except Exception:
-        pass
+        logger.exception("Erreur anti-nuke (suppression de salon)")
+
+
+@bot.event
+async def on_guild_role_create(role):
+    try:
+        await anti_nuke.handle_role_create(role)
+    except Exception:
+        logger.exception("Erreur anti-nuke (création de rôle)")
 
 
 @bot.event
@@ -1567,15 +1666,39 @@ async def on_guild_role_delete(role):
     try:
         await anti_nuke.handle_role_delete(role)
     except Exception:
-        pass
+        logger.exception("Erreur anti-nuke (suppression de rôle)")
+
+
+@bot.event
+async def on_guild_role_update(before, after):
+    try:
+        await anti_nuke.handle_role_update(before, after)
+    except Exception:
+        logger.exception("Erreur anti-nuke (modification de rôle)")
+
+
+@bot.event
+async def on_member_update(before, after):
+    try:
+        await anti_nuke.handle_member_update(before, after)
+    except Exception:
+        logger.exception("Erreur anti-nuke (modification de membre)")
+
+
+@bot.event
+async def on_guild_update(before, after):
+    try:
+        await anti_nuke.handle_guild_update(before, after)
+    except Exception:
+        logger.exception("Erreur anti-nuke (modification du serveur)")
 
 
 @bot.event
 async def on_member_ban(guild, user):
     try:
-        await anti_nuke.handle_ban(guild)
+        await anti_nuke.handle_ban(guild, user)
     except Exception:
-        pass
+        logger.exception("Erreur anti-nuke (ban)")
 
 
 @bot.event
@@ -1583,7 +1706,7 @@ async def on_webhooks_update(channel):
     try:
         await anti_nuke.handle_webhook_create(channel)
     except Exception:
-        pass
+        logger.exception("Erreur anti-nuke (webhook)")
 
 
 @bot.event
@@ -1591,7 +1714,7 @@ async def on_guild_channel_update(before, after):
     try:
         await anti_nuke.handle_channel_update(before, after)
     except Exception:
-        pass
+        logger.exception("Erreur anti-nuke (modification de salon)")
 
 
 @bot.event
@@ -1815,19 +1938,36 @@ async def security_check(ctx: commands.Context):
     lines.append(f"• Action bot nuke: `{nuke_cfg.get('botPunitiveAction', 'ban')}` dès `{nuke_cfg.get('botActionLimit', 1)}` action")
     lines.append(f"• Lockdown auto anti-raid: `{raid_cfg.get('lockdownOnRaid', True)}`")
     lines.append(f"• Kick comptes récents: `{raid_cfg.get('kickYoungAccounts', False)}`")
+    lines.append(f"• Fenêtre lente : `{nuke_cfg.get('slowWindow', 900)} s` (seuils ×`{nuke_cfg.get('slowLimitMultiplier', 3)}`)")
+    lines.append(f"• Protection des permissions critiques : `{nuke_cfg.get('protectCriticalPerms', True)}`")
+    lines.append(f"• Blocage de l'ajout de bots : `{nuke_cfg.get('blockBotAdd', True)}`")
+    log_channel = nuke_cfg.get('logChannelId') or os.getenv('SECURITY_LOG_CHANNEL_ID', '')
+    lines.append(f"• Salon d'alertes : `{log_channel or 'non configuré (alertes en MP au owner)'}`")
+    problems = check_bot_hierarchy(ctx.guild)
+    if problems:
+        lines.extend(f"⚠️ {problem}" for problem in problems)
+    else:
+        lines.append("✅ Hiérarchie et permissions du bot OK")
     embed = discord.Embed(
         title="🛡️ Vérification sécurité anti-nuke / anti-raid",
-        description='\n'.join(lines),
+        description='\n'.join(lines)[:4000],
         color=0x2ecc71,
     )
     await ctx.send(embed=embed)
 
 
 @bot.command(name='giverole')
-@commands.has_permissions(manage_roles=True)
 async def give_role_cmd(ctx: commands.Context, role: discord.Role):
-    """Donne un rôle à tous les membres mentionnés dans le salon (historique complet)."""
+    """Donne un rôle à tous les membres mentionnés dans le salon (historique complet). Réservé au owner."""
     if ctx.guild is None:
+        return
+    if not _is_security_owner(ctx.author.id, ctx.guild):
+        await _security_log(
+            ctx.guild, "⛔ Tentative de commande réservée au owner",
+            f"{ctx.author.mention} (`{ctx.author.id}`) a tenté `!giverole {role.name}`.",
+            color=0xE74C3C, dm=True,
+        )
+        await ctx.send("⛔ Commande réservée au propriétaire du serveur.")
         return
     me = ctx.guild.me
     if role.is_default() or role.managed or role >= me.top_role:
@@ -1871,6 +2011,10 @@ async def give_role_cmd(ctx: commands.Context, role: discord.Role):
             failed += 1
         await asyncio.sleep(0.5)
 
+    await _security_log(
+        ctx.guild, "🎭 !giverole exécuté",
+        f"{ctx.author.mention} a donné {role.mention} à {added} membre(s) ({failed} échec(s)).",
+    )
     await status_msg.edit(
         content=(
             f"✅ Terminé pour {role.mention} — **{added}** ajouté(s), "
@@ -1949,9 +2093,9 @@ async def help_admin(interaction: discord.Interaction):
     embed.add_field(
         name="📊 Système XP (Admin)",
         value=(
-            "`/addxp [user] [amount]` — Ajoute de l'XP (ignore les limites)\n"
-            "`/removexp [user] [amount]` — Retire de l'XP (min 0)\n"
-            "`/resetxp` — Réinitialise l'XP de tout le serveur (irréversible)\n"
+            "`/addxp [user] [amount]` — 🔒 Owner : ajoute de l'XP (ignore les limites)\n"
+            "`/removexp [user] [amount]` — 🔒 Owner : retire de l'XP (min 0)\n"
+            "`/resetxp` — 🔒 Owner : réinitialise l'XP de tout le serveur (irréversible)\n"
             "`/stealorshare [joueur1] [joueur2] [xp]` — Lance un mini-jeu Steal or Share\n"
             "`!syncroles` — Synchronise les rôles de niveau\n"
             "`/setup_roles` — Relancer l'embed de sélection des rôles"
