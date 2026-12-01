@@ -91,6 +91,17 @@ class Config:
             'botPunitiveAction': 'ban',
             'protectBots': True,
             'allowOwner': True,
+            # Nouveaux réglages de sécurité
+            'slowWindow': 900,
+            'slowLimitMultiplier': 3,
+            'slowGlobalLimit': 12,
+            'roleCreateLimit': 3,
+            'kickLimit': 3,
+            'guildUpdateLimit': 3,
+            'criticalPermLimit': 2,
+            'protectCriticalPerms': True,
+            'blockBotAdd': True,
+            'logChannelId': '',
         }
 
 
@@ -179,4 +190,14 @@ def _normalize_nuke(data: Any) -> dict[str, Any]:
         'botPunitiveAction': bot_punitive_action,
         'protectBots': bool(data.get('protectBots', default['protectBots'])),
         'allowOwner': bool(data.get('allowOwner', default['allowOwner'])),
+        'slowWindow': max(60, _to_int(data.get('slowWindow'), default['slowWindow'])),
+        'slowLimitMultiplier': max(1, _to_int(data.get('slowLimitMultiplier'), default['slowLimitMultiplier'])),
+        'slowGlobalLimit': max(1, _to_int(data.get('slowGlobalLimit'), default['slowGlobalLimit'])),
+        'roleCreateLimit': max(1, _to_int(data.get('roleCreateLimit'), default['roleCreateLimit'])),
+        'kickLimit': max(1, _to_int(data.get('kickLimit'), default['kickLimit'])),
+        'guildUpdateLimit': max(1, _to_int(data.get('guildUpdateLimit'), default['guildUpdateLimit'])),
+        'criticalPermLimit': max(1, _to_int(data.get('criticalPermLimit'), default['criticalPermLimit'])),
+        'protectCriticalPerms': bool(data.get('protectCriticalPerms', default['protectCriticalPerms'])),
+        'blockBotAdd': bool(data.get('blockBotAdd', default['blockBotAdd'])),
+        'logChannelId': str(data.get('logChannelId', default['logChannelId']) or '').strip(),
     }
