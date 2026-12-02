@@ -1,17 +1,18 @@
 import datetime
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
 
 import discord
 
+from bot.panic import PanicMode
 from bot.trust_levels import is_trusted, is_security_whitelisted
 
 
 class AntiRaid:
-    def __init__(self, bot: discord.Client, config: dict[str, Any]):
+    def __init__(self, bot: discord.Client, config: dict[str, Any], panic: Optional[PanicMode] = None):
         self.bot = bot
+        self.panic = panic or PanicMode(bot)
         self.join_buckets: dict[int, list[datetime.datetime]] = defaultdict(list)
-        self.lockdown_state: dict[int, list[tuple[int, dict[str, discord.PermissionOverwrite]]]] = {}
         self.update_config(config)
 
     def update_config(self, config: dict[str, Any]) -> None:
@@ -39,33 +40,11 @@ class AntiRaid:
                     self.bot.loop.create_task(member.add_roles(role, reason='Anti-raid quarantine'))
 
     async def enable_lockdown(self, guild: discord.Guild, reason: str):
-        if guild.id in self.lockdown_state:
-            return
-        self.lockdown_state[guild.id] = []
-        for channel in guild.text_channels:
-            overwrites = channel.overwrites_for(guild.default_role)
-            self.lockdown_state[guild.id].append((channel.id, {guild.default_role.id: overwrites}))
-            try:
-                await channel.set_permissions(guild.default_role, send_messages=False, reason=reason)
-            except Exception:
-                continue
+        # Le lockdown est géré par PanicMode (état persistant, redémarrage sans perte)
+        await self.panic.enable(guild, reason)
 
     async def disable_lockdown(self, guild: discord.Guild, reason: str):
-        state = self.lockdown_state.get(guild.id)
-        if not state:
-            return
-        for channel_id, permissions in state:
-            channel = guild.get_channel(channel_id)
-            if not isinstance(channel, discord.TextChannel):
-                continue
-            overwrite = permissions.get(guild.default_role.id)
-            if overwrite is None:
-                continue
-            try:
-                await channel.set_permissions(guild.default_role, overwrite=overwrite, reason=reason)
-            except Exception:
-                continue
-        self.lockdown_state.pop(guild.id, None)
+        await self.panic.disable(guild, reason)
 
     async def handle_lockdown_command(self, interaction: discord.Interaction, enable: bool):
         if not is_trusted(str(interaction.user.id), interaction.guild):
