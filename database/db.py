@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import defaultdict, deque
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -607,7 +608,16 @@ def load_config() -> Config:
     if not client:
         return Config()
     try:
-        rows = client.table("config").select("key,value").execute().data or []
+        try:
+            # On exclut les gros blobs de sécurité (snapshots, état du lockdown) : inutiles pour la config
+            rows = (
+                client.table("config").select("key,value")
+                .not_.like("key", "security_snapshot:%")
+                .not_.like("key", "security_lockdown:%")
+                .execute().data or []
+            )
+        except Exception:
+            rows = client.table("config").select("key,value").execute().data or []
         mapping = {}
         for row in rows:
             value = row.get("value")
@@ -623,7 +633,34 @@ def load_config() -> Config:
         return Config()
 
 
+_CONFIG_CACHE: Optional[tuple[float, Config]] = None
+_CONFIG_CACHE_TTL = 10.0  # secondes
+_CONFIG_CACHE_LOCK = threading.Lock()
+
+
+def _load_config_cached() -> Config:
+    """Config avec cache court : les contrôles de sécurité (whitelist, trust levels) sont appelés très
+    souvent par l'anti-nuke ; on évite ainsi une requête Supabase bloquante à chaque événement."""
+    global _CONFIG_CACHE
+    now = time.monotonic()
+    with _CONFIG_CACHE_LOCK:
+        cached = _CONFIG_CACHE
+    if cached is not None and now - cached[0] < _CONFIG_CACHE_TTL:
+        return cached[1]
+    config = load_config()
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE = (now, config)
+    return config
+
+
+def _invalidate_config_cache() -> None:
+    global _CONFIG_CACHE
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE = None
+
+
 def save_config(config: Config) -> None:
+    _invalidate_config_cache()
     client = _ensure_client()
     if not client:
         return
@@ -642,8 +679,59 @@ async def flush_all() -> None:
     await asyncio.gather(batch_logger.flush(), stats_cache.flush())
 
 
+_KV_MEMORY: dict[str, Any] = {}
+
+
+def get_kv(key: str) -> Any:
+    """Lit une valeur JSON dans la table config (clé libre, ex. 'security_snapshot:<guild>')."""
+    client = _ensure_client()
+    if not client:
+        return _KV_MEMORY.get(key)
+    try:
+        rows = client.table("config").select("value").eq("key", key).limit(1).execute().data or []
+    except Exception as exc:
+        logger.error("Erreur get_kv(%s): %s", key, exc)
+        return _KV_MEMORY.get(key)
+    if not rows:
+        return None
+    value = rows[0].get("value")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            pass
+    return value
+
+
+def set_kv(key: str, value: Any) -> bool:
+    """Écrit une valeur JSON dans la table config. Retourne False si la sauvegarde distante échoue."""
+    _KV_MEMORY[key] = value
+    client = _ensure_client()
+    if not client:
+        return False
+    try:
+        client.table("config").upsert({"key": key, "value": value}, on_conflict="key").execute()
+        return True
+    except Exception as exc:
+        logger.error("Erreur set_kv(%s): %s", key, exc)
+        return False
+
+
+def delete_kv(key: str) -> bool:
+    _KV_MEMORY.pop(key, None)
+    client = _ensure_client()
+    if not client:
+        return False
+    try:
+        client.table("config").delete().eq("key", key).execute()
+        return True
+    except Exception as exc:
+        logger.error("Erreur delete_kv(%s): %s", key, exc)
+        return False
+
+
 def get_trust_levels() -> dict[str, str]:
-    config = load_config()
+    config = _load_config_cached()
     return config.to_dict().get("trust_levels", {}) or {}
 
 
@@ -688,7 +776,7 @@ def toggle_level_hidden(guild_id: str, user_id: str) -> bool:
 
 
 def get_security_whitelist() -> list[str]:
-    config = load_config()
+    config = _load_config_cached()
     return config.to_dict().get("security_whitelist", []) or []
 
 
