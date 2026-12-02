@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+import time
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -8,6 +9,8 @@ from typing import Any, Optional
 import discord
 from discord import AuditLogAction
 
+from bot import server_backup
+from bot.panic import PanicMode
 from bot.security_alerts import (
     CRITICAL_PERMISSIONS_MASK,
     check_bot_hierarchy,
@@ -32,7 +35,21 @@ ACTION_AUDIT_MAP: dict[str, tuple[AuditLogAction, ...]] = {
     'role_create': (AuditLogAction.role_create,),
     'kick': (AuditLogAction.kick,),
     'guild_update': (AuditLogAction.guild_update,),
+    'channel_create': (AuditLogAction.channel_create,),
+    'emoji_delete': (AuditLogAction.emoji_delete, AuditLogAction.sticker_delete),
+    'bulk_delete': (AuditLogAction.message_bulk_delete,),
+    'prune': (AuditLogAction.member_prune,),
 }
+
+# Actions que les AUTRES bots font légitimement (tickets, purge...) : la règle « 1 action = sanction »
+# des bots ne s'y applique pas, les seuils normaux s'appliquent.
+LENIENT_FOR_BOTS = {'channel_create', 'role_create', 'guild_update', 'bulk_delete'}
+
+# Actions qui modifient la structure du serveur : elles déclenchent / gèlent les snapshots
+STRUCTURAL_ACTIONS = {'channel_delete', 'role_delete', 'channel_create', 'role_create', 'channel_update'}
+
+SNAPSHOT_FREEZE_SECONDS = 1800        # après une action non autorisée
+SNAPSHOT_FREEZE_ATTACK_SECONDS = 7200  # après une sanction anti-nuke
 
 ACTION_LABELS: dict[str, str] = {
     'channel_delete': 'suppressions de salons',
@@ -43,6 +60,10 @@ ACTION_LABELS: dict[str, str] = {
     'role_create': 'créations de rôles',
     'kick': 'expulsions',
     'guild_update': 'modifications du serveur',
+    'channel_create': 'créations de salons',
+    'emoji_delete': "suppressions d'emojis / stickers",
+    'bulk_delete': 'suppressions de messages en masse',
+    'prune': 'prunes de membres',
     'critical_perm': 'attributions de permissions critiques',
     '__global__': 'actions sensibles (toutes catégories)',
 }
@@ -58,8 +79,9 @@ class _Tracked:
 
 
 class AntiNuke:
-    def __init__(self, bot: discord.Client, config: dict[str, Any]):
+    def __init__(self, bot: discord.Client, config: dict[str, Any], panic: Optional[PanicMode] = None):
         self.bot = bot
+        self.panic = panic or PanicMode(bot)
         self.action_buckets: dict[int, dict[int, dict[str, list[datetime.datetime]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(list))
         )
@@ -68,12 +90,17 @@ class AntiNuke:
         self._warmed_guilds: set[int] = set()
         self._last_problems: dict[int, str] = {}
         self._hierarchy_tasks: dict[int, asyncio.Task] = {}
+        self._snapshot_frozen_until: dict[int, float] = {}
+        self._snapshot_tasks: dict[int, asyncio.Task] = {}
+        self._background_tasks: set[asyncio.Task] = set()
+        self._snapshot_loop_started = False
         self.update_config(config)
 
     # ------------------------------------------------------------------ config
 
     def update_config(self, config: dict[str, Any]) -> None:
         self.config = (config or {}).get('nuke', {})
+        self.panic.alert_config = self.config
 
     @staticmethod
     def _to_int(value: Any, fallback: int) -> int:
@@ -101,6 +128,10 @@ class AntiNuke:
             'kick': self._to_int(conf.get('kickLimit'), 3),
             'guild_update': self._to_int(conf.get('guildUpdateLimit'), 3),
             'critical_perm': self._to_int(conf.get('criticalPermLimit'), 2),
+            'channel_create': self._to_int(conf.get('channelCreateLimit'), 6),
+            'emoji_delete': self._to_int(conf.get('emojiDeleteLimit'), 5),
+            'bulk_delete': self._to_int(conf.get('bulkDeleteLimit'), 3),
+            'prune': self._to_int(conf.get('pruneLimit'), 1),
         }
 
     async def _alert(self, guild: discord.Guild, title: str, description: str, **kwargs: Any) -> bool:
@@ -207,13 +238,11 @@ class AntiNuke:
         slow_count: int,
         global_fast: int,
         global_slow: int,
-        is_bot_executor: bool,
+        bot_mode: bool,
     ) -> list[str]:
         conf = self.config or {}
         multiplier = max(1, self._to_int(conf.get('slowLimitMultiplier'), 3))
         bot_limit = max(1, self._to_int(conf.get('botActionLimit'), 1))
-        protect_bots = bool(conf.get('protectBots', True))
-        bot_mode = is_bot_executor and protect_bots
 
         fast_limit = self._fast_limits().get(action_type, 0)
         slow_limit = fast_limit * multiplier if fast_limit else 0
@@ -260,7 +289,14 @@ class AntiNuke:
         if executor is None:
             return None
         if self._is_exempt(executor, guild):
+            if action_type in STRUCTURAL_ACTIONS:
+                # Changement légitime de la structure : on remet le snapshot à jour dans quelques instants
+                self._schedule_snapshot(guild)
             return _Tracked(entry, executor, exempt=True)
+
+        if action_type in STRUCTURAL_ACTIONS:
+            # Auteur non autorisé : on gèle les snapshots pour ne pas photographier un serveur saccagé
+            self._freeze_snapshots(guild.id, SNAPSHOT_FREEZE_SECONDS)
 
         now = datetime.datetime.utcnow()
         timestamp = min(self._to_naive_utc(getattr(entry, 'created_at', None)), now)
@@ -268,12 +304,24 @@ class AntiNuke:
         global_fast, global_slow = self._bump_bucket(guild.id, executor.id, '__global__', timestamp, now)
 
         is_bot_executor = bool(getattr(executor, 'bot', False))
-        reasons = self._trip_reasons(action_type, fast_count, slow_count, global_fast, global_slow, is_bot_executor)
+        bot_mode = is_bot_executor and bool(conf.get('protectBots', True)) and action_type not in LENIENT_FOR_BOTS
+        reasons = self._trip_reasons(action_type, fast_count, slow_count, global_fast, global_slow, bot_mode)
         if not reasons:
             return _Tracked(entry, executor, exempt=False, tripped=False)
 
         await self._punish(guild, executor, is_bot_executor, reasons)
         self.action_buckets[guild.id][executor.id].clear()
+        self._freeze_snapshots(guild.id, SNAPSHOT_FREEZE_ATTACK_SECONDS)
+
+        # Panic mode : on verrouille le serveur pendant qu'on rétablit la situation
+        if conf.get('panicOnNuke', True):
+            try:
+                await self.panic.enable(guild, "Anti-nuke : " + " ; ".join(reasons), by=executor.id)
+            except Exception:
+                logger.exception("Panic mode impossible à activer")
+        # Restauration automatique de ce que l'auteur a détruit (en tâche de fond)
+        if conf.get('autoRestore', True):
+            self._spawn(self._auto_restore(guild, executor.id))
         return _Tracked(entry, executor, exempt=False, tripped=True)
 
     # ------------------------------------------------------------------ sanctions
@@ -401,11 +449,28 @@ class AntiNuke:
         await self._track(after.guild, 'channel_update', ACTION_AUDIT_MAP['channel_update'], target_id=after.id)
 
     async def handle_kick(self, member: discord.Member):
-        """Appelé sur chaque départ : ne compte que s'il s'agit d'une expulsion (journal d'audit)."""
-        await self._track(
+        """Appelé sur chaque départ : ne compte que s'il s'agit d'une expulsion ou d'un prune (journal d'audit)."""
+        tracked = await self._track(
             member.guild, 'kick', ACTION_AUDIT_MAP['kick'], target_id=member.id,
             retries=0, initial_delay=0.8,
         )
+        if tracked is None:
+            # Pas une expulsion : peut-être un prune (une seule entrée d'audit pour tous les membres retirés)
+            await self._track(member.guild, 'prune', ACTION_AUDIT_MAP['prune'], retries=0)
+
+    async def handle_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._track(channel.guild, 'channel_create', ACTION_AUDIT_MAP['channel_create'], target_id=channel.id)
+
+    async def handle_emojis_update(self, guild: discord.Guild, before, after, *, stickers: bool = False):
+        """Suppression d'emojis / de stickers (le nuke classique les efface aussi)."""
+        action = AuditLogAction.sticker_delete if stickers else AuditLogAction.emoji_delete
+        after_ids = {item.id for item in after}
+        for item in before:
+            if item.id not in after_ids:
+                await self._track(guild, 'emoji_delete', (action,), target_id=item.id)
+
+    async def handle_bulk_delete(self, guild: discord.Guild):
+        await self._track(guild, 'bulk_delete', ACTION_AUDIT_MAP['bulk_delete'])
 
     async def handle_guild_update(self, before: discord.Guild, after: discord.Guild):
         await self._track(after, 'guild_update', ACTION_AUDIT_MAP['guild_update'])
@@ -625,6 +690,127 @@ class AntiNuke:
             self._last_problems[guild.id] = ''
         return problems
 
+    # ------------------------------------------------------------------ tâches de fond
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+
+        def _done(finished: asyncio.Task) -> None:
+            self._background_tasks.discard(finished)
+            if not finished.cancelled() and finished.exception() is not None:
+                logger.error("Tâche de sécurité en échec", exc_info=finished.exception())
+
+        task.add_done_callback(_done)
+
+    # ------------------------------------------------------------------ snapshots
+
+    def _freeze_snapshots(self, guild_id: int, seconds: int) -> None:
+        until = time.monotonic() + seconds
+        if until > self._snapshot_frozen_until.get(guild_id, 0):
+            self._snapshot_frozen_until[guild_id] = until
+
+    def unfreeze_snapshots(self, guild_id: int) -> None:
+        """À appeler quand le owner a repris la main (fin de lockdown, restauration terminée)."""
+        self._snapshot_frozen_until.pop(guild_id, None)
+
+    def is_snapshot_frozen(self, guild_id: int) -> bool:
+        return time.monotonic() < self._snapshot_frozen_until.get(guild_id, 0)
+
+    async def maybe_snapshot(self, guild: discord.Guild, *, force: bool = False) -> bool:
+        """Prend un snapshot, sauf en plein lockdown ou juste après une action non autorisée."""
+        if not force and (self.panic.is_active(guild.id) or self.is_snapshot_frozen(guild.id)):
+            return False
+        try:
+            return await server_backup.save_snapshot(guild)
+        except Exception:
+            logger.exception("Snapshot impossible sur '%s'", guild.name)
+            return False
+
+    def _schedule_snapshot(self, guild: discord.Guild, delay: float = 90.0) -> None:
+        task = self._snapshot_tasks.get(guild.id)
+        if task is not None and not task.done():
+            return
+
+        async def _later() -> None:
+            await asyncio.sleep(delay)
+            await self.maybe_snapshot(guild)
+
+        self._snapshot_tasks[guild.id] = asyncio.create_task(_later())
+
+    def start_snapshot_loop(self) -> None:
+        """Snapshot périodique de tous les serveurs (une seule boucle, même si on_ready est rappelé)."""
+        if self._snapshot_loop_started:
+            return
+        self._snapshot_loop_started = True
+
+        async def _loop() -> None:
+            await self.bot.wait_until_ready()
+            while not self.bot.is_closed():
+                for guild in list(self.bot.guilds):
+                    await self.maybe_snapshot(guild)
+                interval = max(5, self._to_int((self.config or {}).get('snapshotIntervalMinutes'), 20))
+                await asyncio.sleep(interval * 60)
+
+        self._spawn(_loop())
+
+    # ------------------------------------------------------------------ restauration automatique
+
+    async def _collect_destroyed(self, guild: discord.Guild, executor_id: int) -> tuple[set[int], set[int]]:
+        """Identifiants des salons / rôles supprimés par cet auteur dans la fenêtre longue."""
+        now = datetime.datetime.utcnow()
+        window = self._slow_window()
+        channel_ids: set[int] = set()
+        role_ids: set[int] = set()
+        for action, store in ((AuditLogAction.channel_delete, channel_ids), (AuditLogAction.role_delete, role_ids)):
+            try:
+                async for entry in guild.audit_logs(limit=100, action=action):
+                    timestamp = self._to_naive_utc(getattr(entry, 'created_at', None))
+                    if (now - timestamp).total_seconds() > window:
+                        break
+                    target_id = getattr(entry.target, 'id', None)
+                    if entry.user is not None and entry.user.id == executor_id and target_id is not None:
+                        store.add(int(target_id))
+            except Exception as exc:
+                logger.warning("Anti-nuke : lecture des suppressions impossible : %s", exc)
+        return channel_ids, role_ids
+
+    async def _auto_restore(self, guild: discord.Guild, executor_id: int) -> None:
+        """Recrée ce que l'auteur sanctionné a détruit, d'après le dernier snapshot."""
+        channel_ids, role_ids = await self._collect_destroyed(guild, executor_id)
+        if not channel_ids and not role_ids:
+            return
+        data = await server_backup.load_snapshot_data(guild.id)
+        if data is None:
+            await self._alert(
+                guild,
+                "⚠️ Restauration impossible",
+                f"{len(channel_ids)} salon(s) et {len(role_ids)} rôle(s) ont été supprimés, "
+                "mais aucun snapshot n'existe. Fais `/snapshot` régulièrement.",
+                ping_owner=True,
+            )
+            return
+        missing = server_backup.find_missing(
+            guild, data, role_ids=role_ids, channel_ids=channel_ids, use_previous=True,
+        )
+        if missing.is_empty:
+            await self._alert(
+                guild,
+                "⚠️ Rien à restaurer automatiquement",
+                f"{len(channel_ids)} salon(s) et {len(role_ids)} rôle(s) supprimés par l'auteur, "
+                "mais aucun n'est présent dans le snapshot (créés trop récemment ?).",
+                ping_owner=True,
+            )
+            return
+        report = await server_backup.restore(guild, missing, reason="Anti-nuke : restauration automatique")
+        await self._alert(
+            guild,
+            "♻️ Restauration automatique",
+            f"{missing.describe()}\n\n{report.summary()}",
+            color=0x2ECC71 if not report.failures else 0xF39C12,
+            ping_owner=True,
+        )
+
     # ------------------------------------------------------------------ démarrage
 
     async def warm_up(self, guild: discord.Guild) -> None:
@@ -653,6 +839,8 @@ class AntiNuke:
                         buckets[action_type].append(timestamp)
                         buckets['__global__'].append(timestamp)
                         restored += 1
+                        if action_type in STRUCTURAL_ACTIONS and (now - timestamp).total_seconds() <= SNAPSHOT_FREEZE_SECONDS:
+                            self._freeze_snapshots(guild.id, SNAPSHOT_FREEZE_SECONDS)
                 except discord.Forbidden:
                     logger.warning("Anti-nuke : warm-up impossible sur '%s' (journal d'audit inaccessible).", guild.name)
                     return
