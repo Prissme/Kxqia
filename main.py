@@ -46,7 +46,10 @@ from database.batch_manager import (
 from database.models import Config
 from bot.anti_nuke import AntiNuke
 from bot.anti_raid import AntiRaid
+from bot import server_backup
+from bot.panic import PanicMode
 from bot.security_alerts import send_security_alert, check_bot_hierarchy
+from bot.trust_levels import is_trusted
 from bot.slow_mode import SlowModeManager
 from bot.level_roles import sync_level_roles
 from bot.card_generator import generate_levelup_card, generate_topxp_card, generate_xp_card, generate_roles_card
@@ -167,8 +170,9 @@ db.init_db()
 config = db.load_config()
 
 slow_mode_manager = SlowModeManager(bot, config.to_dict())
-anti_nuke = AntiNuke(bot, config.to_dict())
-anti_raid = AntiRaid(bot, config.to_dict())
+panic_mode = PanicMode(bot)
+anti_nuke = AntiNuke(bot, config.to_dict(), panic=panic_mode)
+anti_raid = AntiRaid(bot, config.to_dict(), panic=panic_mode)
 
 _background_tasks_started = False
 _role_view_added = False
@@ -250,9 +254,17 @@ async def _security_log(
         logger.exception("Impossible d'envoyer le log de sécurité")
 
 
-async def _require_security_owner(interaction: discord.Interaction, command_name: str) -> bool:
-    """Vérifie que l'auteur est le owner. Sinon : refus éphémère + trace + alerte au owner."""
+async def _require_security_owner(
+    interaction: discord.Interaction,
+    command_name: str,
+    *,
+    allow_trusted: bool = False,
+) -> bool:
+    """Vérifie que l'auteur est le owner (ou, avec allow_trusted, un utilisateur de confiance).
+    Sinon : refus éphémère + trace + alerte au owner."""
     if _can_manage_security_whitelist(interaction):
+        return True
+    if allow_trusted and interaction.guild is not None and is_trusted(str(interaction.user.id), interaction.guild):
         return True
     logger.warning("Tentative /%s refusée par %s (%s)", command_name, interaction.user, interaction.user.id)
     await _security_log(
@@ -1201,6 +1213,117 @@ async def whitelistlist_cmd(interaction: discord.Interaction):
             await interaction.response.send_message("Une erreur est survenue.", ephemeral=True)
 
 
+@bot.tree.command(name='lockdown', description="Panic mode : bloque l'écriture pour @everyone sur tout le serveur")
+@app_commands.default_permissions(administrator=True)
+async def lockdown_cmd(interaction: discord.Interaction):
+    if not await _require_security_owner(interaction, 'lockdown', allow_trusted=True):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    state = await panic_mode.enable(
+        interaction.guild, f"Lockdown manuel par {interaction.user}", by=interaction.user.id,
+    )
+    if state is None:
+        await interaction.followup.send("ℹ️ Le lockdown est déjà actif. `/unlockdown` pour le lever.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"🔒 Lockdown activé : {state.get('locked', 0)} salon(s) verrouillé(s). `/unlockdown` pour le lever.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name='unlockdown', description="Lève le lockdown et rétablit les permissions d'origine")
+@app_commands.default_permissions(administrator=True)
+async def unlockdown_cmd(interaction: discord.Interaction):
+    if not await _require_security_owner(interaction, 'unlockdown', allow_trusted=True):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    done = await panic_mode.disable(interaction.guild, f"Levé par {interaction.user}", by=interaction.user.id)
+    if not done:
+        await interaction.followup.send("ℹ️ Aucun lockdown actif.", ephemeral=True)
+        return
+    anti_nuke.unfreeze_snapshots(interaction.guild.id)
+    await interaction.followup.send("🔓 Lockdown levé : permissions d'origine rétablies.", ephemeral=True)
+
+
+@bot.tree.command(name='snapshot', description="Enregistre l'état actuel des rôles et salons (base de la restauration)")
+@app_commands.default_permissions(administrator=True)
+async def snapshot_cmd(interaction: discord.Interaction):
+    if not await _require_security_owner(interaction, 'snapshot'):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    ok = await anti_nuke.maybe_snapshot(interaction.guild, force=True)
+    if not ok:
+        await interaction.followup.send("❌ Snapshot impossible (voir les logs).", ephemeral=True)
+        return
+    guild = interaction.guild
+    anti_nuke.unfreeze_snapshots(guild.id)
+    await _security_log(guild, "📸 Snapshot enregistré", f"Demandé par {interaction.user.mention}.")
+    await interaction.followup.send(
+        f"📸 Snapshot enregistré : {len(guild.channels)} salon(s), {len(guild.roles) - 1} rôle(s).", ephemeral=True,
+    )
+
+
+class RestoreConfirmView(discord.ui.View):
+    def __init__(self, author_id: int, missing: "server_backup.MissingItems"):
+        super().__init__(timeout=90)
+        self.author_id = author_id
+        self.missing = missing
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Cette confirmation ne t'est pas destinée.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Restaurer", style=discord.ButtonStyle.danger, emoji="♻️")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(content="⏳ Restauration en cours… (peut prendre quelques minutes)", view=self)
+        guild = interaction.guild
+        report = await server_backup.restore(
+            guild, self.missing, reason=f"Restauration demandée par {interaction.user}",
+        )
+        anti_nuke.unfreeze_snapshots(guild.id)
+        await _security_log(
+            guild, "♻️ Restauration manuelle",
+            f"{interaction.user.mention} : {report.summary()}", color=0x2ECC71,
+        )
+        try:
+            await interaction.edit_original_response(content=report.summary(), view=None)
+        except discord.HTTPException:
+            pass  # le jeton d'interaction a expiré : le résumé est dans le salon de logs
+        self.stop()
+
+    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Restauration annulée.", view=None)
+        self.stop()
+
+
+@bot.tree.command(name='restore', description="Recrée les salons et rôles supprimés (d'après le dernier snapshot)")
+@app_commands.default_permissions(administrator=True)
+async def restore_cmd(interaction: discord.Interaction):
+    if not await _require_security_owner(interaction, 'restore'):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    data = await server_backup.load_snapshot_data(interaction.guild.id)
+    if data is None:
+        await interaction.followup.send("❌ Aucun snapshot disponible. Fais `/snapshot` d'abord.", ephemeral=True)
+        return
+    missing = server_backup.find_missing(interaction.guild, data)
+    taken_at = (data.get('current') or {}).get('taken_at', '?')
+    if missing.is_empty:
+        await interaction.followup.send(f"✅ Rien à restaurer (snapshot du {taken_at} UTC).", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"Snapshot du {taken_at} UTC : éléments absents du serveur :\n{missing.describe()}\n\n"
+        "Les messages d'un salon supprimé ne reviennent pas. Confirmer la restauration ?",
+        view=RestoreConfirmView(interaction.user.id, missing),
+        ephemeral=True,
+    )
+
+
 @bot.tree.command(name='stealorshare', description="Lance une partie Steal or Share entre deux joueurs pour un pot d'XP")
 @app_commands.describe(joueur1='Premier joueur', joueur2='Second joueur', xp='Montant d\'XP en jeu')
 @app_commands.checks.has_permissions(administrator=True)
@@ -1523,8 +1646,10 @@ async def on_ready():
         try:
             await anti_nuke.warm_up(guild)
             await anti_nuke.run_hierarchy_check(guild)
+            await panic_mode.restore_state(guild)  # lockdown encore actif avant le redémarrage ?
         except Exception:
             logger.exception("Vérifications de sécurité au démarrage impossibles sur '%s'", guild.name)
+    anti_nuke.start_snapshot_loop()  # snapshots réguliers des rôles / salons (restauration après attaque)
 
     try:
         synced = await bot.tree.sync()
@@ -1643,6 +1768,40 @@ async def on_member_remove(member: discord.Member):
         await anti_nuke.handle_kick(member)
     except Exception:
         logger.exception("Erreur anti-nuke (expulsion)")
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    try:
+        await anti_nuke.handle_channel_create(channel)
+    except Exception:
+        logger.exception("Erreur anti-nuke (création de salon)")
+
+
+@bot.event
+async def on_guild_emojis_update(guild, before, after):
+    try:
+        await anti_nuke.handle_emojis_update(guild, before, after)
+    except Exception:
+        logger.exception("Erreur anti-nuke (emojis)")
+
+
+@bot.event
+async def on_guild_stickers_update(guild, before, after):
+    try:
+        await anti_nuke.handle_emojis_update(guild, before, after, stickers=True)
+    except Exception:
+        logger.exception("Erreur anti-nuke (stickers)")
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload):
+    try:
+        guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
+        if guild is not None:
+            await anti_nuke.handle_bulk_delete(guild)
+    except Exception:
+        logger.exception("Erreur anti-nuke (suppression de messages en masse)")
 
 
 @bot.event
@@ -1943,6 +2102,14 @@ async def security_check(ctx: commands.Context):
     lines.append(f"• Blocage de l'ajout de bots : `{nuke_cfg.get('blockBotAdd', True)}`")
     log_channel = nuke_cfg.get('logChannelId') or os.getenv('SECURITY_LOG_CHANNEL_ID', '')
     lines.append(f"• Salon d'alertes : `{log_channel or 'non configuré (alertes en MP au owner)'}`")
+    lines.append(f"• Panic mode auto sur nuke : `{nuke_cfg.get('panicOnNuke', True)}` — restauration auto : `{nuke_cfg.get('autoRestore', True)}`")
+    lines.append(f"• Lockdown actif : `{'oui' if panic_mode.is_active(ctx.guild.id) else 'non'}`")
+    snapshot_data = await server_backup.load_snapshot_data(ctx.guild.id)
+    if snapshot_data:
+        lines.append(f"• Dernier snapshot : `{(snapshot_data.get('current') or {}).get('taken_at', '?')} UTC`"
+                     + (" (gelé)" if anti_nuke.is_snapshot_frozen(ctx.guild.id) else ""))
+    else:
+        lines.append("⚠️ Aucun snapshot : fais `/snapshot` (nécessaire pour la restauration).")
     problems = check_bot_hierarchy(ctx.guild)
     if problems:
         lines.extend(f"⚠️ {problem}" for problem in problems)
