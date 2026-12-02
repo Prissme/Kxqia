@@ -102,6 +102,13 @@ class Config:
             'protectCriticalPerms': True,
             'blockBotAdd': True,
             'logChannelId': '',
+            'channelCreateLimit': 6,
+            'emojiDeleteLimit': 5,
+            'bulkDeleteLimit': 3,
+            'pruneLimit': 1,
+            'panicOnNuke': True,
+            'autoRestore': True,
+            'snapshotIntervalMinutes': 20,
         }
 
 
@@ -200,4 +207,11 @@ def _normalize_nuke(data: Any) -> dict[str, Any]:
         'protectCriticalPerms': bool(data.get('protectCriticalPerms', default['protectCriticalPerms'])),
         'blockBotAdd': bool(data.get('blockBotAdd', default['blockBotAdd'])),
         'logChannelId': str(data.get('logChannelId', default['logChannelId']) or '').strip(),
+        'channelCreateLimit': max(1, _to_int(data.get('channelCreateLimit'), default['channelCreateLimit'])),
+        'emojiDeleteLimit': max(1, _to_int(data.get('emojiDeleteLimit'), default['emojiDeleteLimit'])),
+        'bulkDeleteLimit': max(1, _to_int(data.get('bulkDeleteLimit'), default['bulkDeleteLimit'])),
+        'pruneLimit': max(1, _to_int(data.get('pruneLimit'), default['pruneLimit'])),
+        'panicOnNuke': bool(data.get('panicOnNuke', default['panicOnNuke'])),
+        'autoRestore': bool(data.get('autoRestore', default['autoRestore'])),
+        'snapshotIntervalMinutes': max(5, _to_int(data.get('snapshotIntervalMinutes'), default['snapshotIntervalMinutes'])),
     }
