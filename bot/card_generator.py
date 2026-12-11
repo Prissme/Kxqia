@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFont, ImageSequence
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
 
 logger = logging.getLogger(__name__)
 
@@ -811,3 +811,63 @@ async def generate_roles_card() -> Tuple[io.BytesIO, str]:
     loop = asyncio.get_event_loop()
     buf = await loop.run_in_executor(None, _build_roles_card_sync)
     return buf, "role_card.png"
+
+
+# ========================= QUIZ =========================
+QUIZ_W, QUIZ_H = 680, 300
+_quiz_template: Optional[Image.Image] = None
+
+
+def _build_quiz_template() -> Image.Image:
+    """Même fond que la carte LevelUp (1re image), recadré sans déformation."""
+    global _quiz_template
+    if _quiz_template is None:
+        try:
+            with Image.open(_ROOT / "GIFKxqia.webp") as src:
+                bg = ImageOps.fit(src.convert("RGBA"), (QUIZ_W, QUIZ_H), Image.BICUBIC)
+        except Exception as exc:
+            logger.warning("Fond du quiz introuvable → fallback : %s", exc)
+            bg = _make_fallback_frames(QUIZ_W, QUIZ_H)[0].copy()
+        _dark_overlay(bg, 170)
+        _glass_panel(bg, 16, 16, QUIZ_W - 32, QUIZ_H - 32, r=20)
+        _quiz_template = bg
+    return _quiz_template.copy()
+
+
+def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int) -> List[str]:
+    lines: List[str] = []
+    for word in text.split():
+        candidate = f"{lines[-1]} {word}" if lines else word
+        if lines and draw.textlength(candidate, font=font) <= width:
+            lines[-1] = candidate
+        else:
+            lines.append(word)
+    return lines
+
+
+def _build_quiz_sync(question: str) -> io.BytesIO:
+    canvas = _build_quiz_template()
+    draw = ImageDraw.Draw(canvas)
+    draw.text((QUIZ_W // 2, 58), "QUIZ", font=_font_sekuya(36), fill=GOLD, anchor="mm")
+
+    # Réduit la police jusqu'à ce que la question tienne dans le panneau
+    for size in range(34, 17, -2):
+        font = _font(size, bold=True)
+        lines = _wrap(draw, question, font, QUIZ_W - 90)
+        line_h = int(size * 1.4)
+        if len(lines) * line_h <= 170:
+            break
+
+    top = 182 - (len(lines) - 1) * line_h // 2
+    for i, line in enumerate(lines):
+        draw.text((QUIZ_W // 2, top + i * line_h), line, font=font, fill=TEXT_PRI, anchor="mm")
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+
+async def generate_quiz_card(question: str) -> Tuple[io.BytesIO, str]:
+    buf = await asyncio.to_thread(_build_quiz_sync, question)
+    return buf, "quiz.png"
