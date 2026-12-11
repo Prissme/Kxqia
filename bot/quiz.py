@@ -13,13 +13,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from bot.card_generator import generate_quiz_card
-from bot.quiz_questions import QUESTIONS
+from bot.quiz_questions import HARD_QUESTIONS, QUESTIONS
 from database.supabase_client import get_supabase
 
 logger = logging.getLogger(__name__)
 
 QUIZ_INTERVAL_MINUTES = 2
 POINTS_PER_ANSWER = 10
+HARD_POINTS = 30
+HARD_CHANCE = 0.2  # probabilité qu'une question soit très difficile
 DELETE_DELAY_SECONDS = 15  # après une bonne réponse
 ANSWER_TIMEOUT_SECONDS = 20
 TIMEOUT_DELETE_DELAY_SECONDS = 10
@@ -95,6 +97,7 @@ class Quiz(commands.Cog):
         self.channels: Optional[dict[str, int]] = None  # guild_id -> channel_id
         self.active: dict[int, dict] = {}  # channel_id -> question en cours
         self.deck: list[tuple] = []
+        self.hard_deck: list[tuple] = []
         self.lock = asyncio.Lock()
         self._cleanups: set[asyncio.Task] = set()
 
@@ -111,9 +114,13 @@ class Quiz(commands.Cog):
 
     def _next_question(self) -> tuple:
         # On épuise toute la banque avant de répéter une question
+        if random.random() < HARD_CHANCE:
+            if not self.hard_deck:
+                self.hard_deck = random.sample(HARD_QUESTIONS, len(HARD_QUESTIONS))
+            return (*self.hard_deck.pop(), True)
         if not self.deck:
             self.deck = random.sample(QUESTIONS, len(QUESTIONS))
-        return self.deck.pop()
+        return (*self.deck.pop(), False)
 
     @staticmethod
     async def _delete(*messages: Optional[discord.Message]) -> None:
@@ -130,16 +137,17 @@ class Quiz(commands.Cog):
         if previous:
             previous["timer"].cancel()
             await self._delete(previous["message"])
-        question, answer, aliases = self._next_question()
+        question, answer, aliases, hard = self._next_question()
+        points = HARD_POINTS if hard else POINTS_PER_ANSWER
         embed = discord.Embed(
-            title="🧠 Question de culture générale",
+            title="🔥 Question très difficile" if hard else "🧠 Question de culture générale",
             description=f"Réponds juste en dessous, en français ! Tu as **{ANSWER_TIMEOUT_SECONDS} secondes**.",
-            color=0x5865F2,
+            color=0xE74C3C if hard else 0x5865F2,
         )
-        footer = f"+{POINTS_PER_ANSWER} points pour la première bonne réponse"
+        footer = f"+{points} points pour la première bonne réponse"
         embed.set_footer(text=footer)
         try:
-            image, filename = await generate_quiz_card(question)
+            image, filename = await generate_quiz_card(question, hard)
             embed.set_image(url=f"attachment://{filename}")
             message = await channel.send(embed=embed, file=discord.File(image, filename=filename))
         except Exception:
@@ -147,7 +155,7 @@ class Quiz(commands.Cog):
             embed.set_image(url=None)
             embed.description = f"**{question}**\n\n{embed.description}"
             message = await channel.send(embed=embed)
-        current = {"answer": answer, "aliases": aliases, "message": message}
+        current = {"answer": answer, "aliases": aliases, "message": message, "points": points}
         self.active[channel.id] = current
         current["timer"] = self._spawn(self._timeout(channel, current))
 
@@ -190,12 +198,12 @@ class Quiz(commands.Cog):
     async def _before_ask_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def _add_points(self, member: discord.abc.User, guild_id: int) -> int:
+    async def _add_points(self, member: discord.abc.User, guild_id: int, points: int) -> int:
         key = f"quiz_points:{guild_id}"
         async with self.lock:
             scores = await asyncio.to_thread(_read, key) or {}
             entry = scores.get(str(member.id), {"points": 0})
-            entry = {"name": member.display_name, "points": entry["points"] + POINTS_PER_ANSWER}
+            entry = {"name": member.display_name, "points": entry["points"] + points}
             scores[str(member.id)] = entry
             await asyncio.to_thread(_write, key, scores)
         return entry["points"]
@@ -210,8 +218,8 @@ class Quiz(commands.Cog):
         current["timer"].cancel()
 
         try:
-            total = await self._add_points(message.author, message.guild.id)
-            result = f"Tu gagnes **+{POINTS_PER_ANSWER} points** (total : **{total}**)."
+            total = await self._add_points(message.author, message.guild.id, current["points"])
+            result = f"Tu gagnes **+{current['points']} points** (total : **{total}**)."
         except Exception:
             logger.exception("Quiz : points non enregistrés")
             result = "⚠️ Impossible d'enregistrer tes points pour le moment."
