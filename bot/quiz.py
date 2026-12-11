@@ -1,4 +1,4 @@
-"""Quiz de culture générale : une question toutes les 5 minutes, points et classement."""
+"""Quiz de culture générale : une question toutes les 2 minutes, points et classement."""
 
 import asyncio
 import json
@@ -18,7 +18,7 @@ from database.supabase_client import get_supabase
 
 logger = logging.getLogger(__name__)
 
-QUIZ_INTERVAL_MINUTES = 5
+QUIZ_INTERVAL_MINUTES = 2
 POINTS_PER_ANSWER = 10
 DELETE_DELAY_SECONDS = 15  # après une bonne réponse
 ANSWER_TIMEOUT_SECONDS = 20
