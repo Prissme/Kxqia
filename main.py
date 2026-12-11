@@ -4,7 +4,7 @@ main.py — Version finale avec contrôle XP complet
 - Limite journalière : 3000 XP (reset à minuit UTC)
 - Diminishing returns : -75% après 2000 XP/jour
 - Commandes admin : /addxp, /removexp
-- Cache /topxp : 10 minutes (refresh auto en arrière-plan)
+- Cache /leaderboard : 10 minutes (refresh auto en arrière-plan)
 - Logs HTTP désactivés (plus de spam Koyeb)
 - Level up : image seule (sans embed)
 - Carte XP : classement #X/Y affiché
@@ -374,7 +374,7 @@ async def update_top1_xp_role():
 
 
 async def update_topxp_cache():
-    """Toutes les 10 minutes : régénère le cache /topxp en arrière-plan."""
+    """Toutes les 10 minutes : régénère le cache /leaderboard en arrière-plan."""
     await bot.wait_until_ready()
     while True:
         try:
@@ -402,7 +402,7 @@ async def update_topxp_cache():
                 )
                 if card_buf:
                     _topxp_cache[guild_id] = (card_buf, fname, datetime.datetime.utcnow())
-                    logger.info("Cache /topxp régénéré pour %s", guild.name)
+                    logger.info("Cache /leaderboard régénéré pour %s", guild.name)
 
         except Exception as exc:
             logger.error("Erreur dans update_topxp_cache: %s", exc)
@@ -1411,8 +1411,8 @@ async def stealorshare(interaction: discord.Interaction, joueur1: discord.Member
     )
 
 
-@bot.tree.command(name='topxp', description='Affiche le classement XP du serveur')
-async def topxp_slash(interaction: discord.Interaction):
+@bot.tree.command(name='leaderboard', description='Affiche le classement XP du serveur')
+async def leaderboard_slash(interaction: discord.Interaction):
     if interaction.guild is None:
         await interaction.response.send_message('Cette commande doit être utilisée sur un serveur.', ephemeral=True)
         return
@@ -1470,7 +1470,7 @@ async def topxp_slash(interaction: discord.Interaction):
             await interaction.followup.send(embed=embed)
 
     except Exception as e:
-        logger.error(f"Erreur dans /topxp: {e}")
+        logger.error(f"Erreur dans /leaderboard: {e}")
         await interaction.followup.send("Une erreur est survenue.", ephemeral=True)
 
 
@@ -2213,7 +2213,7 @@ async def help_user(interaction: discord.Interaction):
         name="✨ Expérience",
         value=(
             "`/xp [membre]` — Voir son niveau et son XP\n"
-            "`/topxp` — Voir le classement XP du serveur\n"
+            "`/leaderboard` — Voir le classement XP du serveur\n"
             "`/hidelevel` — Cacher ou afficher ton rôle de niveau\n"
             "`!xp [membre]` — Alias préfixe (image seule)\n"
             "`!rewards` — Voir tous les rôles de récompense XP\n"
