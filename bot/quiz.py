@@ -12,6 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from bot.card_generator import generate_quiz_card
 from bot.quiz_questions import QUESTIONS
 from database.supabase_client import get_supabase
 
@@ -19,7 +20,9 @@ logger = logging.getLogger(__name__)
 
 QUIZ_INTERVAL_MINUTES = 5
 POINTS_PER_ANSWER = 10
-DELETE_DELAY_SECONDS = 15
+DELETE_DELAY_SECONDS = 15  # après une bonne réponse
+ANSWER_TIMEOUT_SECONDS = 20
+TIMEOUT_DELETE_DELAY_SECONDS = 10
 
 _PREFIXES = re.compile(
     r"^(?:(?:je (?:pense|crois|dirais) (?:que )?)|(?:c ?est )|(?:la reponse est )|"
@@ -124,19 +127,48 @@ class Quiz(commands.Cog):
 
     async def ask(self, channel: discord.abc.Messageable) -> None:
         previous = self.active.pop(channel.id, None)
+        if previous:
+            previous["timer"].cancel()
+            await self._delete(previous["message"])
         question, answer, aliases = self._next_question()
         embed = discord.Embed(
             title="🧠 Question de culture générale",
-            description=f"**{question}**\n\nRéponds juste en dessous, en français !",
+            description=f"Réponds juste en dessous, en français ! Tu as **{ANSWER_TIMEOUT_SECONDS} secondes**.",
             color=0x5865F2,
         )
         footer = f"+{POINTS_PER_ANSWER} points pour la première bonne réponse"
-        if previous:
-            footer += f" • Réponse précédente : {previous['answer']}"
-            await self._delete(previous["message"])
         embed.set_footer(text=footer)
-        message = await channel.send(embed=embed)
-        self.active[channel.id] = {"answer": answer, "aliases": aliases, "message": message}
+        try:
+            image, filename = await generate_quiz_card(question)
+            embed.set_image(url=f"attachment://{filename}")
+            message = await channel.send(embed=embed, file=discord.File(image, filename=filename))
+        except Exception:
+            logger.exception("Quiz : image impossible, envoi en texte")
+            embed.set_image(url=None)
+            embed.description = f"**{question}**\n\n{embed.description}"
+            message = await channel.send(embed=embed)
+        current = {"answer": answer, "aliases": aliases, "message": message}
+        self.active[channel.id] = current
+        current["timer"] = self._spawn(self._timeout(channel, current))
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._cleanups.add(task)  # garde une référence jusqu'à la fin
+        task.add_done_callback(self._cleanups.discard)
+        return task
+
+    async def _timeout(self, channel: discord.abc.Messageable, current: dict) -> None:
+        await asyncio.sleep(ANSWER_TIMEOUT_SECONDS)
+        if self.active.get(channel.id) is not current:
+            return
+        del self.active[channel.id]
+        notice = None
+        try:
+            notice = await channel.send(f"⏰ Personne n'a trouvé ! La réponse était **{current['answer']}**.")
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(TIMEOUT_DELETE_DELAY_SECONDS)
+        await self._delete(current["message"], notice)
 
     @tasks.loop(minutes=QUIZ_INTERVAL_MINUTES)
     async def ask_loop(self) -> None:
@@ -175,6 +207,7 @@ class Quiz(commands.Cog):
             return
         # Retiré avant tout `await` : un seul gagnant possible
         del self.active[message.channel.id]
+        current["timer"].cancel()
 
         try:
             total = await self._add_points(message.author, message.guild.id)
@@ -195,9 +228,7 @@ class Quiz(commands.Cog):
             await asyncio.sleep(DELETE_DELAY_SECONDS)
             await self._delete(current["message"], message, reply)
 
-        task = asyncio.create_task(cleanup())
-        self._cleanups.add(task)
-        task.add_done_callback(self._cleanups.discard)
+        self._spawn(cleanup())
 
     # ── Commandes ───────────────────────────────────────────────────────────
     @app_commands.command(name="quiz_start", description="Lance le quiz dans ce salon (admin)")
@@ -215,6 +246,7 @@ class Quiz(commands.Cog):
             if old_channel and old_channel != interaction.channel_id:
                 previous = self.active.pop(old_channel, None)
                 if previous:
+                    previous["timer"].cancel()
                     await self._delete(previous["message"])
             await self.ask(interaction.channel)
         except Exception:
@@ -242,6 +274,7 @@ class Quiz(commands.Cog):
             return
         previous = self.active.pop(channel_id, None)
         if previous:
+            previous["timer"].cancel()
             await self._delete(previous["message"])
         await interaction.followup.send("🛑 Quiz arrêté.")
 
