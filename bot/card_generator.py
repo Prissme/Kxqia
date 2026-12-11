@@ -845,10 +845,11 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, wi
     return lines
 
 
-def _build_quiz_sync(question: str) -> io.BytesIO:
+def _build_quiz_sync(question: str, hard: bool = False) -> io.BytesIO:
     canvas = _build_quiz_template()
     draw = ImageDraw.Draw(canvas)
-    draw.text((QUIZ_W // 2, 58), "QUIZ", font=_font_sekuya(36), fill=GOLD, anchor="mm")
+    draw.text((QUIZ_W // 2, 58), "QUESTION DIFFICILE" if hard else "QUIZ", font=_font_sekuya(30 if hard else 36),
+              fill=(255, 90, 90) if hard else GOLD, anchor="mm")
 
     # Réduit la police jusqu'à ce que la question tienne dans le panneau
     for size in range(34, 17, -2):
@@ -868,6 +869,6 @@ def _build_quiz_sync(question: str) -> io.BytesIO:
     return buf
 
 
-async def generate_quiz_card(question: str) -> Tuple[io.BytesIO, str]:
-    buf = await asyncio.to_thread(_build_quiz_sync, question)
+async def generate_quiz_card(question: str, hard: bool = False) -> Tuple[io.BytesIO, str]:
+    buf = await asyncio.to_thread(_build_quiz_sync, question, hard)
     return buf, "quiz.png"
