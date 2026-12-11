@@ -52,6 +52,7 @@ from bot.security_alerts import send_security_alert, check_bot_hierarchy
 from bot.trust_levels import is_trusted
 from bot.slow_mode import SlowModeManager
 from bot.level_roles import sync_level_roles
+from bot.quiz import Quiz
 from bot.card_generator import generate_levelup_card, generate_topxp_card, generate_xp_card, generate_roles_card
 from voice_xp import voice_xp_loop, get_daily_voice_xp, reset_daily_voice_xp, VOICE_DAILY_CAP
 
@@ -68,6 +69,14 @@ intents.messages = True
 intents.reactions = True
 
 bot = commands.Bot(command_prefix=commands.when_mentioned_or('!', 'e!'), intents=intents, help_command=None)
+quiz = Quiz(bot)
+
+
+async def _setup_hook() -> None:
+    await bot.add_cog(quiz)
+
+
+bot.setup_hook = _setup_hook
 bot.trap_words: dict[int, str] = {}
 bot.blacklist_words: dict[int, set[str]] = {}
 
@@ -1715,6 +1724,7 @@ async def on_message(message: discord.Message):
     await _track_quest_message(message)
     await bot.process_commands(message)
     slow_mode_manager.handle_message(message)
+    await quiz.handle_answer(message)
 
     trap_word = bot.trap_words.get(guild.id)
     if trap_word and trap_word in message.content.lower():
@@ -2209,6 +2219,14 @@ async def help_user(interaction: discord.Interaction):
             "`!rewards` — Voir tous les rôles de récompense XP\n"
             "`!reactlb` — Classement des réactions reçues\n"
             "`!quests` — Voir tes 3 quêtes journalières et leur progression"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🧠 Quiz",
+        value=(
+            "`/points [membre]` — Voir ses points au quiz\n"
+            "`/classement` — Classement du quiz"
         ),
         inline=False,
     )
