@@ -135,3 +135,19 @@ HARD_QUESTIONS: list[tuple[str, str, tuple[str, ...]]] = [
     ("Combien font 17 × 23 ?", "391", ()),
     ("Quel est le plus petit nombre premier supérieur à 100 ?", "101", ()),
 ]
+
+
+# Questions supplémentaires (fichier séparé, format texte) — sans doublons
+from bot.quiz_questions_extra import HARD as _HARD_LINES, NORMAL as _NORMAL_LINES, parse as _parse  # noqa: E402
+
+
+def _merge(target: list, extra: list) -> None:
+    seen = {question for question, _, _ in QUESTIONS + HARD_QUESTIONS}
+    for item in extra:
+        if item[0] not in seen:
+            seen.add(item[0])
+            target.append(item)
+
+
+_merge(QUESTIONS, _parse(_NORMAL_LINES))
+_merge(HARD_QUESTIONS, _parse(_HARD_LINES))
