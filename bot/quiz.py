@@ -1,4 +1,7 @@
-"""Quiz de culture générale (français / anglais) : points, indice, classement."""
+"""Quiz de culture générale (français / anglais) : points, indice, classement.
+
+Plusieurs salons peuvent avoir leur quiz actif en même temps, sur un même serveur.
+"""
 
 import asyncio
 import json
@@ -43,7 +46,9 @@ TEXT = {
         "win_error": "🎉 Ouais, bravo {m}, c'était bien **{a}** ! ⚠️ Impossible d'enregistrer tes points pour le moment.",
         "timeout": "⏰ Personne n'a trouvé ! La réponse était **{a}**.",
         "started": "✅ Quiz lancé ici en **français** : une question toutes les {n} minutes.",
-        "stopped": "🛑 Quiz arrêté.",
+        "stopped": "🛑 Quiz arrêté dans ce salon.",
+        "stopped_all": "🛑 Quiz arrêté dans **{n}** salon(s).",
+        "not_running": "ℹ️ Aucun quiz n'est lancé dans ce salon.",
         "start_error": "❌ Impossible de lancer le quiz (permissions du bot ou Supabase).",
         "stop_error": "❌ Impossible d'arrêter le quiz (Supabase).",
         "unavailable": "❌ Points indisponibles pour le moment.",
@@ -63,7 +68,9 @@ TEXT = {
         "win_error": "🎉 Yes, well done {m}, it was **{a}**! ⚠️ Couldn't save your points right now.",
         "timeout": "⏰ Nobody found it! The answer was **{a}**.",
         "started": "✅ Quiz started here in **English**: one question every {n} minutes.",
-        "stopped": "🛑 Quiz stopped.",
+        "stopped": "🛑 Quiz stopped in this channel.",
+        "stopped_all": "🛑 Quiz stopped in **{n}** channel(s).",
+        "not_running": "ℹ️ No quiz is running in this channel.",
         "start_error": "❌ Couldn't start the quiz (bot permissions or Supabase).",
         "stop_error": "❌ Couldn't stop the quiz (Supabase).",
         "unavailable": "❌ Points are unavailable right now.",
@@ -172,6 +179,15 @@ def _entry(raw: object) -> dict:
     return raw if isinstance(raw, dict) else {"channel": raw, "lang": "fr"}
 
 
+def _entries(raw: object) -> list[dict]:
+    """Liste des salons d'un serveur. Accepte le nouveau format (liste) et les anciens
+    (un id de salon, ou un seul {channel, lang})."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    return [_entry(item) for item in items]
+
+
 LANG_CHOICES = [
     app_commands.Choice(name="Français", value="fr"),
     app_commands.Choice(name="English", value="en"),
@@ -181,7 +197,7 @@ LANG_CHOICES = [
 class Quiz(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.channels: Optional[dict[str, dict]] = None  # guild_id -> {channel, lang}
+        self.channels: Optional[dict[str, list[dict]]] = None  # guild_id -> [{channel, lang}, ...]
         self.active: dict[int, dict] = {}  # channel_id -> question en cours
         self.decks: dict[tuple[str, bool], list[tuple]] = {}
         self.lock = asyncio.Lock()
@@ -193,10 +209,10 @@ class Quiz(commands.Cog):
     async def cog_unload(self) -> None:
         self.ask_loop.cancel()
 
-    async def _load_channels(self) -> dict[str, dict]:
+    async def _load_channels(self) -> dict[str, list[dict]]:
         if self.channels is None:
             raw = await asyncio.to_thread(_read, "quiz_channels") or {}
-            self.channels = {guild: _entry(value) for guild, value in raw.items()}
+            self.channels = {guild: _entries(value) for guild, value in raw.items()}
         return self.channels
 
     def _next_question(self, lang: str) -> tuple:
@@ -288,14 +304,16 @@ class Quiz(commands.Cog):
         except Exception:
             logger.exception("Quiz : impossible de charger les salons")
             return
-        for entry in list(channels.values()):
-            channel = self.bot.get_channel(entry["channel"])
-            if channel is None:
-                continue
-            try:
-                await self.ask(channel, entry["lang"])
-            except Exception:
-                logger.exception("Quiz : envoi impossible dans le salon %s", entry["channel"])
+        # Tous les salons de tous les serveurs, chacun avec sa propre question
+        for entries in list(channels.values()):
+            for entry in list(entries):
+                channel = self.bot.get_channel(entry["channel"])
+                if channel is None:
+                    continue
+                try:
+                    await self.ask(channel, entry["lang"])
+                except Exception:
+                    logger.exception("Quiz : envoi impossible dans le salon %s", entry["channel"])
 
     @ask_loop.before_loop
     async def _before_ask_loop(self) -> None:
@@ -340,12 +358,17 @@ class Quiz(commands.Cog):
         self._spawn(cleanup())
 
     # ── Commandes ───────────────────────────────────────────────────────────
-    async def _guild_lang(self, guild_id: Optional[int]) -> str:
+    async def _guild_lang(self, guild_id: Optional[int], channel_id: Optional[int] = None) -> str:
+        """Langue du quiz du salon donné, sinon celle du premier quiz du serveur (français par défaut)."""
         try:
             channels = await self._load_channels()
         except Exception:
             return "fr"
-        return channels.get(str(guild_id), {}).get("lang", "fr")
+        entries = channels.get(str(guild_id), [])
+        for entry in entries:
+            if entry["channel"] == channel_id:
+                return entry["lang"]
+        return entries[0]["lang"] if entries else "fr"
 
     @app_commands.command(name="quiz_start", description="Lance le quiz dans ce salon (admin)")
     @app_commands.describe(language="Langue des questions et des réponses (français par défaut)")
@@ -357,17 +380,16 @@ class Quiz(commands.Cog):
         self, interaction: discord.Interaction, language: Optional[app_commands.Choice[str]] = None
     ) -> None:
         lang = language.value if language else "fr"
+        guild_key = str(interaction.guild_id)
         await interaction.response.defer(ephemeral=True)
         try:
             channels = await self._load_channels()
-            old = channels.get(str(interaction.guild_id))
-            updated = {**channels, str(interaction.guild_id): {"channel": interaction.channel_id, "lang": lang}}
+            # Ajoute ce salon sans toucher aux quiz déjà lancés ailleurs sur le serveur
+            entries = [e for e in channels.get(guild_key, []) if e["channel"] != interaction.channel_id]
+            entries.append({"channel": interaction.channel_id, "lang": lang})
+            updated = {**channels, guild_key: entries}
             await asyncio.to_thread(_write, "quiz_channels", updated)
             self.channels = updated
-            if old and old["channel"] != interaction.channel_id:
-                previous = self._drop(old["channel"])
-                if previous:
-                    await self._delete(previous["message"])
             await self.ask(interaction.channel, lang)
         except Exception:
             logger.exception("Quiz : démarrage impossible")
@@ -375,26 +397,44 @@ class Quiz(commands.Cog):
             return
         await interaction.followup.send(TEXT[lang]["started"].format(n=QUIZ_INTERVAL_MINUTES))
 
-    @app_commands.command(name="quiz_stop", description="Arrête le quiz sur ce serveur (admin)")
+    @app_commands.command(name="quiz_stop", description="Arrête le quiz dans ce salon (admin)")
+    @app_commands.describe(tous="Arrêter le quiz dans tous les salons du serveur")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
     @app_commands.checks.has_permissions(administrator=True)
-    async def quiz_stop(self, interaction: discord.Interaction) -> None:
+    async def quiz_stop(self, interaction: discord.Interaction, tous: bool = False) -> None:
         await interaction.response.defer(ephemeral=True)
-        lang = await self._guild_lang(interaction.guild_id)
+        guild_key = str(interaction.guild_id)
+        lang = await self._guild_lang(interaction.guild_id, interaction.channel_id)
         try:
             channels = dict(await self._load_channels())
-            entry = channels.pop(str(interaction.guild_id), None)
+            entries = channels.get(guild_key, [])
+            if tous:
+                removed, remaining = entries, []
+            else:
+                removed = [e for e in entries if e["channel"] == interaction.channel_id]
+                remaining = [e for e in entries if e["channel"] != interaction.channel_id]
+            if not removed:
+                await interaction.followup.send(TEXT[lang]["not_running"])
+                return
+            if remaining:
+                channels[guild_key] = remaining
+            else:
+                channels.pop(guild_key, None)
             await asyncio.to_thread(_write, "quiz_channels", channels)
             self.channels = channels
         except Exception:
             logger.exception("Quiz : arrêt impossible")
             await interaction.followup.send(TEXT[lang]["stop_error"])
             return
-        previous = self._drop(entry["channel"]) if entry else None
-        if previous:
-            await self._delete(previous["message"])
-        await interaction.followup.send(TEXT[lang]["stopped"])
+        for entry in removed:
+            previous = self._drop(entry["channel"])
+            if previous:
+                await self._delete(previous["message"])
+        if tous:
+            await interaction.followup.send(TEXT[lang]["stopped_all"].format(n=len(removed)))
+        else:
+            await interaction.followup.send(TEXT[lang]["stopped"])
 
     async def _scores(self, interaction: discord.Interaction, lang: str) -> Optional[list[tuple[str, dict]]]:
         await interaction.response.defer()
@@ -409,7 +449,7 @@ class Quiz(commands.Cog):
     @app_commands.command(name="points", description="Affiche tes points au quiz")
     @app_commands.guild_only()
     async def points(self, interaction: discord.Interaction, membre: Optional[discord.Member] = None) -> None:
-        lang = await self._guild_lang(interaction.guild_id)
+        lang = await self._guild_lang(interaction.guild_id, interaction.channel_id)
         ranking = await self._scores(interaction, lang)
         if ranking is None:
             return
@@ -426,7 +466,7 @@ class Quiz(commands.Cog):
     @app_commands.command(name="classement", description="Classement des points au quiz")
     @app_commands.guild_only()
     async def classement(self, interaction: discord.Interaction) -> None:
-        lang = await self._guild_lang(interaction.guild_id)
+        lang = await self._guild_lang(interaction.guild_id, interaction.channel_id)
         ranking = await self._scores(interaction, lang)
         if ranking is None:
             return
