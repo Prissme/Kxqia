@@ -151,3 +151,10 @@ def _merge(target: list, extra: list) -> None:
 
 _merge(QUESTIONS, _parse(_NORMAL_LINES))
 _merge(HARD_QUESTIONS, _parse(_HARD_LINES))
+
+
+# Questions à thèmes : football, animés, Brawl Stars, christianisme, islam
+from bot.quiz_questions_themes import THEMES_HARD as _THEMES_HARD, THEMES_NORMAL as _THEMES_NORMAL  # noqa: E402
+
+_merge(QUESTIONS, _THEMES_NORMAL)
+_merge(HARD_QUESTIONS, _THEMES_HARD)
